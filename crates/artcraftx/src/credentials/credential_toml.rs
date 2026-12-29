@@ -5,15 +5,10 @@ use core_types::enums::generation_source::GenerationSource;
 use crate::credentials::credential_user_info::CredentialUserInfo;
 use crate::error::artcraftx_credential_error::ArtcraftXCredentialError;
 use serde_derive::{Deserialize, Serialize};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use core_types::identifiers::credential_id::CredentialId;
-
-#[cfg(unix)]
-use std::fs::Permissions;
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use tempfile::NamedTempFile;
 
 /// The on-disk (TOML) shape of a credential file.
 ///
@@ -146,31 +141,17 @@ impl CredentialToml {
   }
 }
 
-/// Replace `path` with `contents` atomically: write `<path>.tmp` in the same
-/// folder, then rename it over `path`. On Unix the new file is owner-only
-/// (0600), so an existing file with wider permissions is tightened too. Use
-/// this for every file in the credentials folder.
+/// Replace `path` with `contents` atomically: write a new temp file in the
+/// same folder, then rename it over `path`. Each call has a temp file of its
+/// own, which on Unix only the owner can read (0600) from the moment it is
+/// created, and which is removed again when the save fails. Use this for every
+/// file in the credentials folder.
 pub fn replace_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-  let mut temp_path = path.as_os_str().to_os_string();
-  temp_path.push(".tmp");
-  let temp_path = PathBuf::from(temp_path);
-  write_owner_only(&temp_path, contents)?;
-  std::fs::rename(&temp_path, path)
-}
-
-/// Create (or truncate) `path` and write `contents`. On Unix a new file gets
-/// mode 0600 when it is created, not afterwards, so it is not readable by
-/// other users while it is being written. A file that is there already, such as
-/// a temp file an interrupted save left behind, gets it before the first byte.
-fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-  let mut options = OpenOptions::new();
-  options.write(true).create(true).truncate(true);
-  #[cfg(unix)]
-  options.mode(0o600);
-  let mut file = options.open(path)?;
-  #[cfg(unix)]
-  file.set_permissions(Permissions::from_mode(0o600))?;
-  file.write_all(contents)
+  let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+  let mut temp_file = NamedTempFile::new_in(folder)?;
+  temp_file.write_all(contents)?;
+  temp_file.persist(path)?;
+  Ok(())
 }
 
 #[cfg(test)]
@@ -326,6 +307,8 @@ mod tests {
   #[cfg(unix)]
   mod file_mode_tests {
     use super::*;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn saved_file_is_owner_only() {
@@ -336,7 +319,7 @@ mod tests {
 
       assert_eq!(file_mode(&path), 0o600, "credential file mode was {:o}", file_mode(&path));
       assert_eq!(CredentialToml::load(&path).unwrap(), file);
-      assert!(!path.with_extension("toml.tmp").exists());
+      assert_eq!(files_in(dir.path()), 1, "no temp file is left");
     }
 
     #[test]
@@ -354,18 +337,42 @@ mod tests {
     }
 
     #[test]
-    fn a_readable_temp_file_left_behind_is_tightened() {
+    fn a_save_does_not_write_into_a_file_that_is_there() {
       let dir = tempfile::tempdir().unwrap();
       let path = dir.path().join("fal_api.toml");
-      let temp_path = path.with_extension("toml.tmp");
-      std::fs::write(&temp_path, "half a file").unwrap();
-      std::fs::set_permissions(&temp_path, Permissions::from_mode(0o644)).unwrap();
+      let left_behind = path.with_extension("toml.tmp");
+      std::fs::write(&left_behind, "half a file").unwrap();
+      std::fs::set_permissions(&left_behind, Permissions::from_mode(0o644)).unwrap();
 
       let file: CredentialToml = toml::from_str(HAND_WRITTEN_API_KEY_FILE).unwrap();
       file.save(&path).unwrap();
 
       assert_eq!(file_mode(&path), 0o600, "credential file mode was {:o}", file_mode(&path));
+      assert_eq!(std::fs::read_to_string(&left_behind).unwrap(), "half a file");
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temp_file() {
+      let dir = tempfile::tempdir().unwrap();
+      let path = dir.path().join("fal_api.toml");
+      std::fs::create_dir(&path).unwrap();
+
+      let file: CredentialToml = toml::from_str(HAND_WRITTEN_API_KEY_FILE).unwrap();
+      assert!(file.save(&path).is_err(), "a folder has that name");
+      assert_eq!(files_in(dir.path()), 1, "only that folder");
+    }
+
+    #[test]
+    fn a_file_with_the_longest_name_is_saved() {
+      let dir = tempfile::tempdir().unwrap();
+      let path = dir.path().join(format!("{}.toml", "a".repeat(250)));
+      let file: CredentialToml = toml::from_str(HAND_WRITTEN_API_KEY_FILE).unwrap();
+      file.save(&path).unwrap();
       assert_eq!(CredentialToml::load(&path).unwrap(), file);
+    }
+
+    fn files_in(folder: &Path) -> usize {
+      std::fs::read_dir(folder).unwrap().count()
     }
 
     fn file_mode(path: &Path) -> u32 {
