@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use core_types::identifiers::credential_id::CredentialId;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 /// The on-disk (TOML) shape of a credential file.
 ///
@@ -148,13 +150,16 @@ impl CredentialToml {
 
 /// Create (or truncate) `path` and write `contents`. On Unix a new file gets
 /// mode 0600 when it is created, not afterwards, so it is not readable by
-/// other users while it is being written.
+/// other users while it is being written. A file that is there already, such as
+/// a temp file an interrupted save left behind, gets it before the first byte.
 fn write_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
   let mut options = OpenOptions::new();
   options.write(true).create(true).truncate(true);
   #[cfg(unix)]
   options.mode(0o600);
   let mut file = options.open(path)?;
+  #[cfg(unix)]
+  file.set_permissions(Permissions::from_mode(0o600))?;
   file.write_all(contents)
 }
 
@@ -311,7 +316,6 @@ mod tests {
   #[cfg(unix)]
   mod file_mode_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn saved_file_is_owner_only() {
@@ -333,6 +337,21 @@ mod tests {
       std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
       let file = CredentialToml::load(&path).unwrap();
+      file.save(&path).unwrap();
+
+      assert_eq!(file_mode(&path), 0o600, "credential file mode was {:o}", file_mode(&path));
+      assert_eq!(CredentialToml::load(&path).unwrap(), file);
+    }
+
+    #[test]
+    fn a_readable_temp_file_left_behind_is_tightened() {
+      let dir = tempfile::tempdir().unwrap();
+      let path = dir.path().join("fal_api.toml");
+      let temp_path = path.with_extension("toml.tmp");
+      std::fs::write(&temp_path, "half a file").unwrap();
+      std::fs::set_permissions(&temp_path, Permissions::from_mode(0o644)).unwrap();
+
+      let file: CredentialToml = toml::from_str(HAND_WRITTEN_API_KEY_FILE).unwrap();
       file.save(&path).unwrap();
 
       assert_eq!(file_mode(&path), 0o600, "credential file mode was {:o}", file_mode(&path));
