@@ -144,11 +144,14 @@ impl CredentialToml {
 /// Replace `path` with `contents` atomically: write a new temp file in the
 /// same folder, then rename it over `path`. Each call has a temp file of its
 /// own, which on Unix only the owner can read (0600) from the moment it is
-/// created, and which is removed again when the save fails. Use this for every
-/// file in the credentials folder.
+/// created, and which is removed again when the save returns an error. Use this
+/// for every file in the credentials folder.
 pub fn replace_owner_only(path: &Path, contents: &[u8]) -> std::io::Result<()> {
   let folder = path.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
   let mut temp_file = NamedTempFile::new_in(folder)?;
+  // The umask can take the owner's rights away from a new file too.
+  #[cfg(unix)]
+  temp_file.as_file().set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
   temp_file.write_all(contents)?;
   temp_file.persist(path)?;
   Ok(())
